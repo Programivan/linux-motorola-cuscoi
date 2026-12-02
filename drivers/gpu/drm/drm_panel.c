@@ -22,6 +22,7 @@
  */
 
 #include <linux/backlight.h>
+#include <linux/device.h>
 #include <linux/err.h>
 #include <linux/module.h>
 
@@ -31,6 +32,32 @@
 
 static DEFINE_MUTEX(panel_lock);
 static LIST_HEAD(panel_list);
+
+static bool alpinoid_cuscoi_stub_panel;
+static int __init alpinoid_cuscoi_stub_panel_setup(char *str)
+{
+	alpinoid_cuscoi_stub_panel = true;
+	return 1;
+}
+__setup("alpinoid_cuscoi_stub_panel=", alpinoid_cuscoi_stub_panel_setup);
+
+static struct device alpinoid_cuscoi_stub_dev;
+static const struct drm_panel_funcs alpinoid_cuscoi_stub_funcs;
+static struct drm_panel alpinoid_cuscoi_stub_panel_obj = {
+	.dev = &alpinoid_cuscoi_stub_dev,
+	.funcs = &alpinoid_cuscoi_stub_funcs,
+	.list = LIST_HEAD_INIT(alpinoid_cuscoi_stub_panel_obj.list),
+};
+
+static int __init alpinoid_cuscoi_stub_panel_init(void)
+{
+	if (alpinoid_cuscoi_stub_panel) {
+		device_initialize(&alpinoid_cuscoi_stub_dev);
+		dev_set_name(&alpinoid_cuscoi_stub_dev, "alpinoid-cuscoi-stub-panel");
+	}
+	return 0;
+}
+core_initcall(alpinoid_cuscoi_stub_panel_init);
 
 /**
  * DOC: drm panel
@@ -332,6 +359,10 @@ struct drm_panel *of_drm_find_panel(const struct device_node *np)
 	}
 
 	mutex_unlock(&panel_lock);
+	if (alpinoid_cuscoi_stub_panel) {
+		alpinoid_cuscoi_stub_dev.of_node = (struct device_node *)np;
+		return &alpinoid_cuscoi_stub_panel_obj;
+	}
 	return ERR_PTR(-EPROBE_DEFER);
 }
 EXPORT_SYMBOL(of_drm_find_panel);

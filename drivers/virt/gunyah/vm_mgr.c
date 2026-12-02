@@ -10,6 +10,7 @@
 #include <linux/file.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/slab.h>
 #include <linux/xarray.h>
 
 #include <uapi/linux/gunyah.h>
@@ -642,7 +643,7 @@ int gunyah_gup_setup_demand_paging(struct gunyah_vm *ghvm)
 	if (!count)
 		goto out;
 
-	entries = kcalloc(count, sizeof(*entries), GFP_KERNEL);
+	entries = kvcalloc(count, sizeof(*entries), GFP_KERNEL);
 	if (!entries) {
 		ret = -ENOMEM;
 		goto out;
@@ -660,7 +661,7 @@ int gunyah_gup_setup_demand_paging(struct gunyah_vm *ghvm)
 	}
 
 	ret = gunyah_rm_vm_set_demand_paging(ghvm->rm, ghvm->vmid, i, entries);
-	kfree(entries);
+	kvfree(entries);
 out:
 	up_read(&ghvm->bindings_lock);
 	return ret;
@@ -979,7 +980,7 @@ int gunyah_gup_reclaim_parcel(struct gunyah_vm *ghvm,
 			account_locked_vm(ghvm->mm_s, 1, false);
 		}
 
-		kfree(parcel->mem_entries);
+		kvfree(parcel->mem_entries);
 		kfree(parcel->acl_entries);
 	}
 

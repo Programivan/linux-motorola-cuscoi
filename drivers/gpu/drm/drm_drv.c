@@ -26,6 +26,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#include <linux/aperture.h>
 #include <linux/debugfs.h>
 #include <linux/fs.h>
 #include <linux/module.h>
@@ -905,6 +906,9 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
 {
 	const struct drm_driver *driver = dev->driver;
 	int ret;
+
+	if (driver->name && strncmp(driver->name, "msm", 3) == 0)
+		aperture_remove_all_conflicting_devices(driver->name);
 
 	if (!driver->load)
 		drm_mode_config_validate(dev);

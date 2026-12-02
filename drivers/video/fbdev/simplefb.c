@@ -16,15 +16,18 @@
 #include <linux/errno.h>
 #include <linux/fb.h>
 #include <linux/io.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/platform_data/simplefb.h>
 #include <linux/platform_device.h>
 #include <linux/clk.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_clk.h>
 #include <linux/of_platform.h>
 #include <linux/parser.h>
 #include <linux/regulator/consumer.h>
+#include <asm/cacheflush.h>
 
 static const struct fb_fix_screeninfo simplefb_fix = {
 	.id		= "simple",
@@ -72,6 +75,7 @@ struct simplefb_par {
 	resource_size_t base;
 	resource_size_t size;
 	struct resource *mem;
+	bool is_memremap;
 #if defined CONFIG_OF && defined CONFIG_COMMON_CLK
 	bool clks_enabled;
 	unsigned int clk_count;
@@ -98,8 +102,12 @@ static void simplefb_destroy(struct fb_info *info)
 
 	simplefb_regulators_destroy(info->par);
 	simplefb_clocks_destroy(info->par);
-	if (info->screen_base)
-		iounmap(info->screen_base);
+	if (info->screen_base) {
+		if (par->is_memremap)
+			memunmap((__force void *)info->screen_base);
+		else
+			iounmap(info->screen_base);
+	}
 
 	framebuffer_release(info);
 
@@ -107,9 +115,90 @@ static void simplefb_destroy(struct fb_info *info)
 		release_mem_region(mem->start, resource_size(mem));
 }
 
+static void simplefb_flush_rect(struct fb_info *info, u32 dy, u32 height)
+{
+	struct simplefb_par *par = info->par;
+	u32 y0, y1;
+	unsigned long start, end;
+
+	if (!par->is_memremap || !info->screen_base || !height)
+		return;
+
+	y0 = min(dy, info->var.yres);
+	y1 = min(dy + height, info->var.yres);
+	if (y1 <= y0)
+		return;
+
+	start = (unsigned long)info->screen_base +
+		(unsigned long)y0 * info->fix.line_length;
+	end = (unsigned long)info->screen_base +
+	      (unsigned long)y1 * info->fix.line_length;
+	dcache_clean_inval_poc(start, end);
+}
+
+static void simplefb_fillrect(struct fb_info *info,
+			      const struct fb_fillrect *rect)
+{
+	cfb_fillrect(info, rect);
+	simplefb_flush_rect(info, rect->dy, rect->height);
+}
+
+static void simplefb_copyarea(struct fb_info *info,
+			      const struct fb_copyarea *area)
+{
+	cfb_copyarea(info, area);
+	simplefb_flush_rect(info, area->dy, area->height);
+}
+
+static void simplefb_imageblit(struct fb_info *info,
+			       const struct fb_image *image)
+{
+	cfb_imageblit(info, image);
+	simplefb_flush_rect(info, image->dy, image->height);
+}
+
+static ssize_t simplefb_write(struct fb_info *info, const char __user *buf,
+			      size_t count, loff_t *ppos)
+{
+	struct simplefb_par *par = info->par;
+	loff_t pos = *ppos;
+	ssize_t ret;
+
+	ret = fb_io_write(info, buf, count, ppos);
+	if (ret > 0 && par->is_memremap && info->screen_base) {
+		unsigned long start = (unsigned long)info->screen_base + pos;
+		dcache_clean_inval_poc(start, start + ret);
+	}
+	return ret;
+}
+
+static int simplefb_open(struct fb_info *info, int user)
+{
+	struct simplefb_par *par = info->par;
+
+	if (par->is_memremap && info->screen_base && info->fix.smem_len) {
+		unsigned long start = (unsigned long)info->screen_base;
+
+		dcache_clean_inval_poc(start, start + info->fix.smem_len);
+	}
+	return 0;
+}
+
+static int simplefb_blank(int blank, struct fb_info *info)
+{
+	return 0;
+}
+
 static const struct fb_ops simplefb_ops = {
 	.owner		= THIS_MODULE,
-	FB_DEFAULT_IOMEM_OPS,
+	.fb_open	= simplefb_open,
+	.fb_read	= fb_io_read,
+	.fb_write	= simplefb_write,
+	.fb_blank	= simplefb_blank,
+	.fb_fillrect	= simplefb_fillrect,
+	.fb_copyarea	= simplefb_copyarea,
+	.fb_imageblit	= simplefb_imageblit,
+	__FB_DEFAULT_IOMEM_OPS_MMAP,
 	.fb_destroy	= simplefb_destroy,
 	.fb_setcolreg	= simplefb_setcolreg,
 };
@@ -418,6 +507,7 @@ static int simplefb_probe(struct platform_device *pdev)
 	struct fb_info *info;
 	struct simplefb_par *par;
 	struct resource *res, *mem;
+	bool use_memremap;
 
 	if (fb_get_options("simplefb", NULL))
 		return -ENODEV;
@@ -437,15 +527,20 @@ static int simplefb_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	mem = request_mem_region(res->start, resource_size(res), "simplefb");
-	if (!mem) {
-		/*
-		 * We cannot make this fatal. Sometimes this comes from magic
-		 * spaces our resource handlers simply don't know about. Use
-		 * the I/O-memory resource as-is and try to map that instead.
-		 */
-		dev_warn(&pdev->dev, "simplefb: cannot reserve video memory at %pR\n", res);
+	use_memremap = pfn_is_map_memory(__phys_to_pfn(res->start));
+	if (use_memremap) {
 		mem = res;
+	} else {
+		mem = request_mem_region(res->start, resource_size(res), "simplefb");
+		if (!mem) {
+			/*
+			 * We cannot make this fatal. Sometimes this comes from magic
+			 * spaces our resource handlers simply don't know about. Use
+			 * the I/O-memory resource as-is and try to map that instead.
+			 */
+			dev_warn(&pdev->dev, "simplefb: cannot reserve video memory at %pR\n", res);
+			mem = res;
+		}
 	}
 
 	info = framebuffer_alloc(sizeof(struct simplefb_par), &pdev->dev);
@@ -475,10 +570,16 @@ static int simplefb_probe(struct platform_device *pdev)
 
 	par->base = info->fix.smem_start;
 	par->size = info->fix.smem_len;
+	par->is_memremap = use_memremap;
 
 	info->fbops = &simplefb_ops;
-	info->screen_base = ioremap_wc(info->fix.smem_start,
-				       info->fix.smem_len);
+	if (use_memremap) {
+		info->screen_base = (__force void __iomem *)memremap(
+			info->fix.smem_start, info->fix.smem_len, MEMREMAP_WB);
+	} else {
+		info->screen_base = ioremap_wc(info->fix.smem_start,
+					       info->fix.smem_len);
+	}
 	if (!info->screen_base) {
 		ret = -ENOMEM;
 		goto error_fb_release;
@@ -526,7 +627,10 @@ error_regulators:
 error_clocks:
 	simplefb_clocks_destroy(par);
 error_unmap:
-	iounmap(info->screen_base);
+	if (par->is_memremap)
+		memunmap((__force void *)info->screen_base);
+	else
+		iounmap(info->screen_base);
 error_fb_release:
 	framebuffer_release(info);
 error_release_mem_region:
@@ -558,7 +662,75 @@ static struct platform_driver simplefb_driver = {
 	.remove_new = simplefb_remove,
 };
 
-module_platform_driver(simplefb_driver);
+static struct platform_device *cuscoi_simplefb_pdev;
+
+static void __init simplefb_register_cuscoi_splash(void)
+{
+	static const struct simplefb_platform_data pdata = {
+		.width = 1080,
+		.height = 2400,
+		.stride = 1080 * 4,
+		.format = "a8r8g8b8",
+	};
+	struct device_node *np;
+	struct resource res;
+	struct resource fb_res;
+	resource_size_t needed = (resource_size_t)pdata.stride * pdata.height;
+	const char *label = NULL;
+
+	np = of_find_compatible_node(NULL, NULL, "simple-framebuffer");
+	if (np) {
+		of_node_put(np);
+		return;
+	}
+
+	np = of_find_node_by_name(NULL, "splash_region");
+	if (!np)
+		return;
+
+	if (!of_property_read_string(np, "label", &label) &&
+	    strcmp(label, "cont_splash_region") != 0) {
+		of_node_put(np);
+		return;
+	}
+
+	if (of_address_to_resource(np, 0, &res) || resource_size(&res) < needed) {
+		of_node_put(np);
+		return;
+	}
+	of_node_put(np);
+
+	fb_res = (struct resource)DEFINE_RES_MEM(res.start, needed);
+	cuscoi_simplefb_pdev = platform_device_register_resndata(NULL,
+		"simple-framebuffer", 0, &fb_res, 1, &pdata, sizeof(pdata));
+	if (IS_ERR(cuscoi_simplefb_pdev)) {
+		pr_warn("simplefb: failed to register cuscoi splash pdev: %pe\n",
+			cuscoi_simplefb_pdev);
+		cuscoi_simplefb_pdev = NULL;
+	}
+}
+
+static int __init simplefb_init(void)
+{
+	int ret;
+
+	simplefb_register_cuscoi_splash();
+	ret = platform_driver_register(&simplefb_driver);
+	if (ret && cuscoi_simplefb_pdev) {
+		platform_device_unregister(cuscoi_simplefb_pdev);
+		cuscoi_simplefb_pdev = NULL;
+	}
+	return ret;
+}
+module_init(simplefb_init);
+
+static void __exit simplefb_exit(void)
+{
+	platform_driver_unregister(&simplefb_driver);
+	if (cuscoi_simplefb_pdev)
+		platform_device_unregister(cuscoi_simplefb_pdev);
+}
+module_exit(simplefb_exit);
 
 MODULE_AUTHOR("Stephen Warren <swarren@wwwdotorg.org>");
 MODULE_DESCRIPTION("Simple framebuffer driver");

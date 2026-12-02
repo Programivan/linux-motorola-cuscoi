@@ -94,16 +94,28 @@ temp_crit_show(struct device *dev, struct device_attribute *attr, char *buf)
 }
 
 
+static void thermal_hwmon_format_type(const struct thermal_zone_device *tz,
+				      char *type)
+{
+	/* Expose primary Qualcomm CPU subsystem sensor as cpu_thermal for htop/libsensors */
+	if (!strcmp(tz->type, "cpuss-0")) {
+		strscpy(type, "cpu_thermal", THERMAL_NAME_LENGTH);
+		return;
+	}
+	strscpy(type, tz->type, THERMAL_NAME_LENGTH);
+	strreplace(type, '-', '_');
+}
+
 static struct thermal_hwmon_device *
 thermal_hwmon_lookup_by_type(const struct thermal_zone_device *tz)
 {
 	struct thermal_hwmon_device *hwmon;
 	char type[THERMAL_NAME_LENGTH];
 
+	thermal_hwmon_format_type(tz, type);
+
 	mutex_lock(&thermal_hwmon_list_lock);
 	list_for_each_entry(hwmon, &thermal_hwmon_list, node) {
-		strcpy(type, tz->type);
-		strreplace(type, '-', '_');
 		if (!strcmp(hwmon->type, type)) {
 			mutex_unlock(&thermal_hwmon_list_lock);
 			return hwmon;
@@ -156,8 +168,7 @@ int thermal_add_hwmon_sysfs(struct thermal_zone_device *tz)
 		return -ENOMEM;
 
 	INIT_LIST_HEAD(&hwmon->tz_list);
-	strscpy(hwmon->type, tz->type, THERMAL_NAME_LENGTH);
-	strreplace(hwmon->type, '-', '_');
+	thermal_hwmon_format_type(tz, hwmon->type);
 	hwmon->device = hwmon_device_register_for_thermal(&tz->device,
 							  hwmon->type, hwmon);
 	if (IS_ERR(hwmon->device)) {

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/clk.h>
+#include <linux/mm.h>
 #include <linux/of_clk.h>
 #include <linux/minmax.h>
 #include <linux/of_address.h>
 #include <linux/platform_data/simplefb.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <asm/cacheflush.h>
 
 #include <drm/drm_aperture.h>
 #include <drm/drm_atomic.h>
@@ -235,6 +237,7 @@ struct simpledrm_device {
 
 	/* memory management */
 	struct iosys_map screen_base;
+	bool is_memremap;
 
 	/* modesetting */
 	uint32_t formats[8];
@@ -477,6 +480,26 @@ static const uint64_t simpledrm_primary_plane_format_modifiers[] = {
 	DRM_FORMAT_MOD_INVALID
 };
 
+static void simpledrm_flush_rect(struct simpledrm_device *sdev, int y1, int y2)
+{
+	unsigned long start, end;
+	int clamped_y1, clamped_y2;
+
+	if (!sdev->is_memremap || sdev->screen_base.is_iomem || !sdev->screen_base.vaddr)
+		return;
+
+	clamped_y1 = clamp_t(int, y1, 0, sdev->mode.vdisplay);
+	clamped_y2 = clamp_t(int, y2, 0, sdev->mode.vdisplay);
+	if (clamped_y2 <= clamped_y1)
+		return;
+
+	start = (unsigned long)sdev->screen_base.vaddr +
+		(unsigned long)clamped_y1 * sdev->pitch;
+	end = (unsigned long)sdev->screen_base.vaddr +
+	      (unsigned long)clamped_y2 * sdev->pitch;
+	dcache_clean_inval_poc(start, end);
+}
+
 static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 							 struct drm_atomic_state *state)
 {
@@ -508,6 +531,7 @@ static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane
 		iosys_map_incr(&dst, drm_fb_clip_offset(sdev->pitch, sdev->format, &dst_clip));
 		drm_fb_blit(&dst, &sdev->pitch, sdev->format->format, shadow_plane_state->data,
 			    fb, &damage);
+		simpledrm_flush_rect(sdev, dst_clip.y1, dst_clip.y2);
 	}
 
 	drm_dev_exit(idx);
@@ -527,6 +551,7 @@ static void simpledrm_primary_plane_helper_atomic_disable(struct drm_plane *plan
 
 	/* Clear screen to black if disabled */
 	iosys_map_memset(&sdev->screen_base, 0, 0, sdev->pitch * sdev->mode.vdisplay);
+	simpledrm_flush_rect(sdev, 0, sdev->mode.vdisplay);
 
 	drm_dev_exit(idx);
 }
@@ -737,8 +762,6 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 
 		iosys_map_set_vaddr(&sdev->screen_base, screen_base);
 	} else {
-		void __iomem *screen_base;
-
 		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 		if (!res)
 			return ERR_PTR(-EINVAL);
@@ -749,25 +772,41 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 			return ERR_PTR(ret);
 		}
 
-		drm_dbg(dev, "using I/O memory framebuffer at %pr\n", res);
+		if (pfn_is_map_memory(__phys_to_pfn(res->start))) {
+			void *screen_base;
 
-		mem = devm_request_mem_region(&pdev->dev, res->start, resource_size(res),
-					      drv->name);
-		if (!mem) {
-			/*
-			 * We cannot make this fatal. Sometimes this comes from magic
-			 * spaces our resource handlers simply don't know about. Use
-			 * the I/O-memory resource as-is and try to map that instead.
-			 */
-			drm_warn(dev, "could not acquire memory region %pr\n", res);
-			mem = res;
+			drm_dbg(dev, "using WB memremap framebuffer at %pr\n", res);
+			screen_base = devm_memremap(&pdev->dev, res->start, resource_size(res),
+						    MEMREMAP_WB);
+			if (IS_ERR(screen_base))
+				return screen_base;
+
+			iosys_map_set_vaddr(&sdev->screen_base, screen_base);
+			sdev->is_memremap = true;
+			simpledrm_flush_rect(sdev, 0, height);
+		} else {
+			void __iomem *screen_base;
+
+			drm_dbg(dev, "using I/O memory framebuffer at %pr\n", res);
+
+			mem = devm_request_mem_region(&pdev->dev, res->start, resource_size(res),
+						      drv->name);
+			if (!mem) {
+				/*
+				 * We cannot make this fatal. Sometimes this comes from magic
+				 * spaces our resource handlers simply don't know about. Use
+				 * the I/O-memory resource as-is and try to map that instead.
+				 */
+				drm_warn(dev, "could not acquire memory region %pr\n", res);
+				mem = res;
+			}
+
+			screen_base = devm_ioremap_wc(&pdev->dev, mem->start, resource_size(mem));
+			if (!screen_base)
+				return ERR_PTR(-ENOMEM);
+
+			iosys_map_set_vaddr_iomem(&sdev->screen_base, screen_base);
 		}
-
-		screen_base = devm_ioremap_wc(&pdev->dev, mem->start, resource_size(mem));
-		if (!screen_base)
-			return ERR_PTR(-ENOMEM);
-
-		iosys_map_set_vaddr_iomem(&sdev->screen_base, screen_base);
 	}
 
 	/*
@@ -911,7 +950,75 @@ static struct platform_driver simpledrm_platform_driver = {
 	.remove_new = simpledrm_remove,
 };
 
-module_platform_driver(simpledrm_platform_driver);
+static struct platform_device *cuscoi_simpledrm_pdev;
+
+static void __init simpledrm_register_cuscoi_splash(void)
+{
+	static const struct simplefb_platform_data pdata = {
+		.width = 1080,
+		.height = 2400,
+		.stride = 1080 * 4,
+		.format = "a8r8g8b8",
+	};
+	struct device_node *np;
+	struct resource res;
+	struct resource fb_res;
+	resource_size_t needed = (resource_size_t)pdata.stride * pdata.height;
+	const char *label = NULL;
+
+	np = of_find_compatible_node(NULL, NULL, "simple-framebuffer");
+	if (np) {
+		of_node_put(np);
+		return;
+	}
+
+	np = of_find_node_by_name(NULL, "splash_region");
+	if (!np)
+		return;
+
+	if (!of_property_read_string(np, "label", &label) &&
+	    strcmp(label, "cont_splash_region") != 0) {
+		of_node_put(np);
+		return;
+	}
+
+	if (of_address_to_resource(np, 0, &res) || resource_size(&res) < needed) {
+		of_node_put(np);
+		return;
+	}
+	of_node_put(np);
+
+	fb_res = (struct resource)DEFINE_RES_MEM(res.start, needed);
+	cuscoi_simpledrm_pdev = platform_device_register_resndata(NULL,
+		"simple-framebuffer", 0, &fb_res, 1, &pdata, sizeof(pdata));
+	if (IS_ERR(cuscoi_simpledrm_pdev)) {
+		pr_warn("simpledrm: failed to register cuscoi splash pdev: %pe\n",
+			cuscoi_simpledrm_pdev);
+		cuscoi_simpledrm_pdev = NULL;
+	}
+}
+
+static int __init simpledrm_init(void)
+{
+	int ret;
+
+	simpledrm_register_cuscoi_splash();
+	ret = platform_driver_register(&simpledrm_platform_driver);
+	if (ret && cuscoi_simpledrm_pdev) {
+		platform_device_unregister(cuscoi_simpledrm_pdev);
+		cuscoi_simpledrm_pdev = NULL;
+	}
+	return ret;
+}
+module_init(simpledrm_init);
+
+static void __exit simpledrm_exit(void)
+{
+	platform_driver_unregister(&simpledrm_platform_driver);
+	if (cuscoi_simpledrm_pdev)
+		platform_device_unregister(cuscoi_simpledrm_pdev);
+}
+module_exit(simpledrm_exit);
 
 MODULE_DESCRIPTION(DRIVER_DESC);
 MODULE_LICENSE("GPL v2");

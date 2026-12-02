@@ -8,6 +8,7 @@
 #include <asm/gunyah.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
+#include <linux/slab.h>
 
 #include "rsc_mgr.h"
 #include "vm_mgr.h"
@@ -487,7 +488,11 @@ int gunyah_gup_share_parcel(struct gunyah_vm *ghvm, struct gunyah_rm_mem_parcel 
 	}
 
 	offset = gunyah_gfn_to_gpa(*gfn) - b->guest_phys_addr;
-	pages = kcalloc(*nr, sizeof(*pages), GFP_KERNEL_ACCOUNT);
+	/*
+	 * Large guests can require hundreds of KiB just for the pinned-page
+	 * pointer array; use vmalloc fallback rather than high-order kmalloc.
+	 */
+	pages = kvcalloc(*nr, sizeof(*pages), GFP_KERNEL_ACCOUNT);
 	if (!pages) {
 		ret = -ENOMEM;
 		goto unlock;
@@ -549,7 +554,7 @@ int gunyah_gup_share_parcel(struct gunyah_vm *ghvm, struct gunyah_rm_mem_parcel 
 	}
 
 	/* overallocate & assume no large folios */
-	parcel->mem_entries = kcalloc(pinned, sizeof(parcel->mem_entries[0]),
+	parcel->mem_entries = kvcalloc(pinned, sizeof(parcel->mem_entries[0]),
 					GFP_KERNEL_ACCOUNT);
 	if (!parcel->mem_entries) {
 		ret = -ENOMEM;
@@ -582,7 +587,7 @@ int gunyah_gup_share_parcel(struct gunyah_vm *ghvm, struct gunyah_rm_mem_parcel 
 free_acl:
 	kfree(parcel->acl_entries);
 	parcel->acl_entries = NULL;
-	kfree(parcel->mem_entries);
+	kvfree(parcel->mem_entries);
 	parcel->mem_entries = NULL;
 	parcel->n_mem_entries = 0;
 unaccount_pages:
@@ -590,7 +595,7 @@ unaccount_pages:
 unpin_pages:
 	unpin_user_pages(pages, pinned);
 free_pages:
-	kfree(pages);
+	kvfree(pages);
 unlock:
 	up_read(&ghvm->bindings_lock);
 	return ret;

@@ -3493,6 +3493,9 @@ static int __init con_init(void)
 	console_unlock();
 
 #ifdef CONFIG_VT_CONSOLE
+	if (console_loglevel < 7)
+		console_loglevel = 7;
+	add_preferred_console("tty", 0, NULL);
 	register_console(&vt_console_driver);
 #endif
 	return 0;
